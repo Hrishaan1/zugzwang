@@ -332,14 +332,17 @@ button {
   background-size: 7px 7px;
 }
 
+/*
+ * Highlights live on the square layer, which sits BELOW the piece layer.
+ * Never raise a square's z-index here: its opaque background would cover
+ * the piece standing on it and the piece would seem to vanish on select.
+ */
 .sq:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 3px var(--blue-hi), inset 0 0 0 5px var(--paper-hi);
-  z-index: 5;
 }
 
 .sq-selected {
-  z-index: 4;
   box-shadow: inset 0 0 0 4px var(--yellow), inset 0 0 0 6.5px var(--ink);
 }
 
