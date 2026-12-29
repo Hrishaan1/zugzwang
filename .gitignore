@@ -1,0 +1,9 @@
+node_modules
+dist
+.vercel
+*.log
+.DS_Store
+# Generated puzzle pack (built from the CC0 Lichess puzzle database by scripts/build-puzzles.mjs)
+public/puzzles
+src/generated/pool-stats.json
+shots/
