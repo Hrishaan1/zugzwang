@@ -1,18 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Square } from 'chess.js';
 import { Board } from './components/Board';
 import { Piece } from './components/Pieces';
 import {
+  COLOR_NAME,
+  PROMO_NAME,
   cancelPromotion,
   checkSquareOf,
   choosePromotion,
   clickSquare,
-  COLOR_NAME,
   createGame,
   expectedMoveOf,
   moveSlotsOf,
   opponentReply,
-  PROMO_NAME,
   requestHint,
   revealSolution,
   targetsFor,
@@ -20,27 +20,145 @@ import {
   type GameState,
   type PromoPiece,
 } from './lib/game';
-import type { Puzzle } from './lib/puzzle';
 import {
   accuracyOf,
   applyOutcome,
   defaultProgress,
   loadProgress,
   saveProgress,
+  START_RATING,
   type Outcome,
   type Progress,
 } from './lib/rating';
-import { PuzzleStore } from './lib/store';
+import { PuzzleStore, type PuzzleManifest } from './lib/store';
 import { displayThemes, headlineFor } from './lib/themes';
 
-const OPPONENT_DELAY = 650;
-const WRONG_DELAY = 900;
+const OPPONENT_DELAY_MS = 360;
+const WRONG_UNDO_MS = 640;
 
-interface SolvedCard {
-  outcome: Outcome;
-  delta: number | null;
-  prevRating: number;
-  puzzle: Puzzle;
+function Sparkline({ history }: { history: number[] }) {
+  const points = history.length >= 2 ? history : [history[0] ?? START_RATING, history[0] ?? START_RATING];
+  const min = Math.min(...points) - 10;
+  const max = Math.max(...points) + 10;
+  const span = Math.max(1, max - min);
+  const coords = points.map((v, i) => {
+    const x = points.length === 1 ? 0 : (i / (points.length - 1)) * 100;
+    const y = 26 - ((v - min) / span) * 22;
+    return [Number(x.toFixed(2)), Number(y.toFixed(2))] as const;
+  });
+  const last = coords[coords.length - 1];
+  return (
+    <svg className="spark" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true" data-testid="sparkline">
+      <polyline points={coords.map(([x, y]) => `${x},${y}`).join(' ')} fill="none" vectorEffect="non-scaling-stroke" />
+      <circle cx={last[0]} cy={last[1]} r="2.4" />
+    </svg>
+  );
+}
+
+function Masthead({ progress, manifest }: { progress: Progress; manifest: PuzzleManifest | null }) {
+  return (
+    <header className="masthead">
+      <div className="brand">
+        <span className="brand-tile" aria-hidden="true">
+          <Piece type="n" color="w" />
+        </span>
+        <div className="brand-text">
+          <span className="brand-word">ZUGZWANG</span>
+          <span className="brand-sub">Unlimited chess tactics</span>
+        </div>
+      </div>
+      <p className="masthead-note">
+        No sign-up <span aria-hidden="true">✶</span> No daily limit <span aria-hidden="true">✶</span>{' '}
+        {manifest ? `${manifest.poolSize.toLocaleString('en-US')} multi-move puzzles` : 'Multi-move puzzles only'}
+      </p>
+      <dl className="masthead-stats" aria-label="Your quick stats">
+        <div>
+          <dt>Rating</dt>
+          <dd data-testid="masthead-rating">{progress.rating}</dd>
+        </div>
+        <div>
+          <dt>Streak</dt>
+          <dd data-testid="masthead-streak">{progress.streak}</dd>
+        </div>
+        <div>
+          <dt>Solved</dt>
+          <dd data-testid="masthead-solved">{progress.solved}</dd>
+        </div>
+      </dl>
+    </header>
+  );
+}
+
+const TICKER_ITEMS = [
+  'NO DAILY LIMIT',
+  'EVERY PUZZLE IS MULTI-MOVE',
+  'NO SIGN-UP',
+  'RATED IN YOUR BROWSER',
+  'THE COMPULSION TO MOVE',
+];
+
+function Ticker({ poolSize }: { poolSize: number | null }) {
+  const items = [
+    ...(poolSize ? [`${poolSize.toLocaleString('en-US')} PUZZLES IN THE POOL`] : []),
+    ...TICKER_ITEMS,
+  ];
+  const row = (
+    <span className="ticker-row">
+      {items.map((t) => (
+        <span className="ticker-item" key={t}>
+          <span className="ticker-star" aria-hidden="true">
+            ✶
+          </span>
+          {t}
+        </span>
+      ))}
+    </span>
+  );
+  return (
+    <div className="ticker" aria-hidden="true">
+      <div className="ticker-track">
+        {row}
+        {row}
+      </div>
+    </div>
+  );
+}
+
+function PromoPicker({
+  color,
+  onPick,
+  onCancel,
+}: {
+  color: 'w' | 'b';
+  onPick: (p: PromoPiece) => void;
+  onCancel: () => void;
+}) {
+  const options: PromoPiece[] = ['q', 'r', 'b', 'n'];
+  return (
+    <div className="promo" role="dialog" aria-label="Choose a promotion piece" data-testid="promo-picker">
+      <p className="promo-title">Promote to</p>
+      <div className="promo-options">
+        {options.map((p) => (
+          <button
+            key={p}
+            type="button"
+            className="promo-btn"
+            data-promo={p}
+            aria-label={`Promote to ${PROMO_NAME[p]}`}
+            onClick={() => onPick(p)}
+          >
+            <span className="promo-piece">
+              <Piece type={p} color={color} />
+            </span>
+            <span className="promo-name">{PROMO_NAME[p]}</span>
+          </button>
+        ))}
+      </div>
+      <button type="button" className="promo-cancel" onClick={onCancel}>
+        Cancel
+      </button>
+    </div>
+  );
 }
 
 export default function App() {
@@ -50,472 +168,432 @@ export default function App() {
 
   const [progress, setProgress] = useState<Progress>(() => loadProgress());
   const progressRef = useRef(progress);
-  progressRef.current = progress;
-
+  const [manifest, setManifest] = useState<PuzzleManifest | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootNonce, setBootNonce] = useState(0);
   const [game, setGame] = useState<GameState | null>(null);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [errorText, setErrorText] = useState('');
-  const [card, setCard] = useState<SolvedCard | null>(null);
+  const gameRef = useRef<GameState | null>(null);
+  const runIdRef = useRef(0);
   const [loadingNext, setLoadingNext] = useState(false);
-  const [poolSize, setPoolSize] = useState<number | null>(null);
-  const [sourceLabel, setSourceLabel] = useState('');
-  const [confirmReset, setConfirmReset] = useState(false);
+  const [nextError, setNextError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState('');
 
-  const runRef = useRef(0);
-  const gameRef = useRef<GameState | null>(game);
-  gameRef.current = game;
-  const cardRef = useRef<SolvedCard | null>(card);
-  cardRef.current = card;
-  const nextBtnRef = useRef<HTMLButtonElement | null>(null);
-
-  function updateProgress(next: Progress) {
+  const commitProgress = useCallback((next: Progress) => {
     progressRef.current = next;
     setProgress(next);
     saveProgress(next);
-  }
-
-  /** Apply a finished attempt (solved/revealed) and store the result card. */
-  const finish = useCallback((state: GameState) => {
-    const outcome = state.outcome;
-    if (!outcome) return;
-    const prev = progressRef.current;
-    const { progress: next, delta } = applyOutcome(prev, {
-      puzzleId: state.puzzle.id,
-      puzzleRating: state.puzzle.rating,
-      outcome,
-    });
-    progressRef.current = next;
-    setProgress(next);
-    saveProgress(next);
-    setCard({ outcome, delta, prevRating: prev.rating, puzzle: state.puzzle });
   }, []);
 
-  /** Move to a fresh puzzle, avoiding recent ones (and the current one). */
-  const loadNext = useCallback(
-    async (excludeId?: string) => {
-      setLoadingNext(true);
+  const putGame = useCallback((next: GameState) => {
+    gameRef.current = next;
+    setGame(next);
+  }, []);
+
+  const recordOutcome = useCallback(
+    (outcome: Outcome, g: GameState) => {
+      const { progress: next } = applyOutcome(progressRef.current, {
+        puzzleId: g.puzzle.id,
+        puzzleRating: g.puzzle.rating,
+        outcome,
+      });
+      commitProgress(next);
+    },
+    [commitProgress],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
       try {
-        if (!store.manifest) {
-          const m = await store.init();
-          setPoolSize(m.poolSize);
-          setSourceLabel(m.source);
+        setBootError(null);
+        const m = await store.init();
+        if (cancelled) return;
+        setManifest(m);
+        const p = progressRef.current;
+        const puzzle = await store.pick({ rating: p.rating, seen: p.seen, recent: p.recent });
+        if (cancelled) return;
+        runIdRef.current += 1;
+        putGame(createGame(puzzle, runIdRef.current));
+      } catch (err) {
+        if (!cancelled) setBootError(err instanceof Error ? err.message : 'Something went wrong while loading puzzles.');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [store, putGame, bootNonce]);
+
+  const loadNext = useCallback(
+    async (skipUnfinished: boolean) => {
+      setLoadingNext(true);
+      setNextError(null);
+      try {
+        const g = gameRef.current;
+        if (skipUnfinished && g && g.phase !== 'solved' && g.phase !== 'revealed') {
+          recordOutcome('skipped', g);
         }
         const p = progressRef.current;
         const puzzle = await store.pick({
           rating: p.rating,
           seen: p.seen,
           recent: p.recent,
-          excludeId: excludeId ?? gameRef.current?.puzzle.id,
+          excludeId: g?.puzzle.id,
         });
-        runRef.current += 1;
-        const state = createGame(puzzle, runRef.current);
-        gameRef.current = state;
-        setGame(state);
-        setCard(null);
-        setStatus('ready');
+        runIdRef.current += 1;
+        putGame(createGame(puzzle, runIdRef.current));
       } catch (err) {
-        setErrorText(err instanceof Error ? err.message : 'Something went wrong while loading puzzles.');
-        setStatus('error');
+        setNextError(err instanceof Error ? err.message : 'Could not load the next puzzle.');
       } finally {
         setLoadingNext(false);
       }
     },
-    [store],
+    [store, putGame, recordOutcome],
   );
 
-  // Initial load.
-  useEffect(() => {
-    void loadNext();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Opponent reply timer: runs after a correct solver move while phase === 'opponent'.
+  // The opponent answers from the line after a short beat.
   useEffect(() => {
     if (!game || game.phase !== 'opponent') return;
     const runId = game.runId;
     const timer = window.setTimeout(() => {
-      const cur = gameRef.current;
-      if (!cur || cur.runId !== runId || cur.phase !== 'opponent') return;
-      const t = opponentReply(cur);
-      gameRef.current = t.state;
-      setGame(t.state);
-    }, OPPONENT_DELAY);
+      const g = gameRef.current;
+      if (!g || g.runId !== runId || g.phase !== 'opponent') return;
+      const { state, finished } = opponentReply(g);
+      putGame(state);
+      if (finished) recordOutcome(finished, state);
+    }, OPPONENT_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [game]);
+  }, [game?.phase, game?.runId, game?.step, game, putGame, recordOutcome]);
 
-  // Wrong move timer: show the move briefly, then undo it.
+  // A wrong legal move is shown, then taken back.
   useEffect(() => {
     if (!game || game.phase !== 'wrong') return;
     const runId = game.runId;
     const timer = window.setTimeout(() => {
-      const cur = gameRef.current;
-      if (!cur || cur.runId !== runId || cur.phase !== 'wrong') return;
-      const next = undoWrongMove(cur);
-      gameRef.current = next;
-      setGame(next);
-    }, WRONG_DELAY);
+      const g = gameRef.current;
+      if (!g || g.runId !== runId || g.phase !== 'wrong') return;
+      putGame(undoWrongMove(g));
+    }, WRONG_UNDO_MS);
     return () => window.clearTimeout(timer);
-  }, [game]);
-
-  // A finished attempt updates rating/progress exactly once.
-  useEffect(() => {
-    if (!game || !game.outcome || game.phase !== 'solved' && game.phase !== 'revealed') return;
-    if (cardRef.current && cardRef.current.puzzle.id === game.puzzle.id) return;
-    finish(game);
-  }, [game, finish]);
-
-  // Keyboard: N or Enter for the next puzzle once finished.
-  useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      const cur = gameRef.current;
-      if (!cur || !cardRef.current) return;
-      if (e.key === 'Enter' || e.key === 'n' || e.key === 'N') {
-        if (document.activeElement instanceof HTMLButtonElement) return;
-        e.preventDefault();
-        void loadNext();
-      }
-      if (e.key === 'Escape') {
-        setConfirmReset(false);
-      }
-    }
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [loadNext]);
-
-  const apply = useCallback((t: { state: GameState; finished: Outcome | null }) => {
-    gameRef.current = t.state;
-    setGame(t.state);
-  }, []);
+  }, [game?.phase, game?.runId, game?.wrongKey, game, putGame]);
 
   const onSquareClick = useCallback(
     (square: Square) => {
-      const cur = gameRef.current;
-      if (!cur) return;
-      apply(clickSquare(cur, square, progressRef.current.rating));
+      const g = gameRef.current;
+      if (!g || g.phase !== 'solving') return;
+      const { state, finished } = clickSquare(g, square, progressRef.current.rating);
+      putGame(state);
+      if (finished) recordOutcome(finished, state);
     },
-    [apply],
+    [putGame, recordOutcome],
   );
 
-  const onPromo = useCallback(
+  const onPromote = useCallback(
     (piece: PromoPiece) => {
-      const cur = gameRef.current;
-      if (!cur) return;
-      apply(choosePromotion(cur, piece, progressRef.current.rating));
+      const g = gameRef.current;
+      if (!g || g.phase !== 'solving' || !g.promo) return;
+      const { state, finished } = choosePromotion(g, piece, progressRef.current.rating);
+      putGame(state);
+      if (finished) recordOutcome(finished, state);
     },
-    [apply],
+    [putGame, recordOutcome],
   );
+
+  const onCancelPromo = useCallback(() => {
+    const g = gameRef.current;
+    if (!g) return;
+    putGame(cancelPromotion(g));
+  }, [putGame]);
 
   const onHint = useCallback(() => {
-    const cur = gameRef.current;
-    if (!cur) return;
-    const next = requestHint(cur);
-    if (next !== cur) apply({ state: next, finished: null });
-  }, [apply]);
+    const g = gameRef.current;
+    if (!g || g.phase !== 'solving') return;
+    putGame(requestHint(g));
+  }, [putGame]);
 
   const onReveal = useCallback(() => {
-    const cur = gameRef.current;
-    if (!cur) return;
-    apply(revealSolution(cur, progressRef.current.rating));
-  }, [apply]);
+    const g = gameRef.current;
+    if (!g || (g.phase !== 'solving' && g.phase !== 'opponent')) return;
+    const { state, finished } = revealSolution(g, progressRef.current.rating);
+    putGame(state);
+    if (finished) recordOutcome(finished, state);
+  }, [putGame, recordOutcome]);
 
   const onNext = useCallback(() => {
-    void loadNext();
+    const g = gameRef.current;
+    const unfinished = Boolean(g && g.phase !== 'solved' && g.phase !== 'revealed');
+    void loadNext(unfinished);
   }, [loadNext]);
 
   const onReset = useCallback(() => {
-    setConfirmReset(false);
-    const fresh = defaultProgress();
-    updateProgress(fresh);
-    void loadNext();
-  }, [loadNext]);
+    if (typeof window !== 'undefined' && !window.confirm('Reset your rating, streak and history?')) return;
+    commitProgress(defaultProgress());
+    void loadNext(false);
+  }, [commitProgress, loadNext]);
 
-  // Move focus to "Next puzzle" when a puzzle is finished (only if nothing else is focused).
+  // Derived view data. Hooks must run before any early return.
+  const targets = useMemo(() => (game ? targetsFor(game) : new Map<Square, boolean>()), [game]);
+  const checkSquare = useMemo(() => (game ? checkSquareOf(game) : null), [game]);
+  const expected = game ? expectedMoveOf(game) : null;
+  const hint = useMemo(() => {
+    if (!game || game.phase !== 'solving' || game.hintLevel === 0 || !expected) return null;
+    return game.hintLevel >= 2 ? { from: expected.from, to: expected.to } : { from: expected.from };
+  }, [game, expected]);
+  const slots = useMemo(() => (game ? moveSlotsOf(game) : []), [game]);
+  const themes = useMemo(
+    () => (game ? displayThemes(game.puzzle.themes, game.puzzle.solverMoves, 3) : []),
+    [game],
+  );
+
+  // Keep the live region text in sync with the feedback line.
+  const feedbackText = game?.feedback.text ?? '';
   useEffect(() => {
-    if (card && document.activeElement === document.body && nextBtnRef.current) {
-      nextBtnRef.current.focus({ preventScroll: true });
-    }
-  }, [card]);
+    setAnnounce(feedbackText);
+  }, [feedbackText, game?.runId]);
 
-  if (status === 'loading' || !game) {
-    if (status === 'error') {
-      return (
-        <div className="app app-center">
-          <div className="stripes" aria-hidden="true" />
-          <main className="error-panel">
-            <p className="kicker">POSTER OUT OF PRINT</p>
-            <h1 className="error-title">The puzzle pack did not load.</h1>
-            <p className="error-text">{errorText}</p>
-            <button type="button" className="btn btn-primary" onClick={() => void loadNext()}>
-              Try again
-            </button>
-          </main>
-        </div>
-      );
-    }
+  if (!game) {
     return (
-      <div className="app app-center">
-        <div className="stripes" aria-hidden="true" />
-        <main className="loading-panel" aria-live="polite">
-          <p className="kicker">UNLIMITED TACTICS · NO SIGN-UP · NO DAILY LIMIT</p>
-          <h1 className="masthead">
-            <span className="masthead-zug">ZUG</span>
-            <span className="masthead-zwang">ZWANG</span>
-            <span className="masthead-dot">.</span>
-          </h1>
-          <p className="loading-text">Rolling out the poster…</p>
+      <div className="app app-boot">
+        <Masthead progress={progress} manifest={manifest} />
+        <main className="boot">
+          {bootError ? (
+            <div className="boot-card" role="alert">
+              <p className="boot-kicker">The board is stuck</p>
+              <h1 className="boot-title">COULD NOT LOAD THE PUZZLES</h1>
+              <p className="boot-text">{bootError}</p>
+              <button type="button" className="btn btn-primary" onClick={() => setBootNonce((n) => n + 1)}>
+                Try again
+              </button>
+            </div>
+          ) : (
+            <div className="boot-card" role="status" aria-live="polite">
+              <p className="boot-kicker">Unlimited chess tactics</p>
+              <h1 className="boot-title">
+                SHUFFLING
+                <br />
+                THE DECK
+              </h1>
+              <div className="boot-bar" aria-hidden="true">
+                <span />
+              </div>
+              <p className="boot-text">Setting the board with multi-move puzzles near your rating.</p>
+            </div>
+          )}
         </main>
+        <Ticker poolSize={manifest?.poolSize ?? null} />
       </div>
     );
   }
 
   const puzzle = game.puzzle;
-  const orientation = puzzle.solverColor;
-  const targets = targetsFor(game);
-  const hint = hintOf(game);
-  const slots = moveSlotsOf(game);
-  const themes = displayThemes(puzzle.themes, puzzle.solverMoves);
-  const headline = headlineFor(puzzle.themes, puzzle.solverMoves);
+  const solverColor = puzzle.solverColor;
   const finished = game.phase === 'solved' || game.phase === 'revealed';
-  const interactive = game.phase === 'solving' && !game.promo;
-  const checkSquare = checkSquareOf(game);
-  const toMoveColor = game.phase === 'opponent' ? 'w' : puzzle.solverColor;
+  const interactive = game.phase === 'solving' && !game.promo && !loadingNext;
+  const canHint = game.phase === 'solving' && game.hintLevel < 2;
+  const canReveal = game.phase === 'solving' || game.phase === 'opponent';
+  const accuracy = accuracyOf(progress);
+  const deltaLabel = game.delta === null ? '' : `${game.delta > 0 ? '+' : ''}${game.delta}`;
+  const headline = headlineFor(puzzle.themes, puzzle.solverMoves);
+  const chips = themes.length ? themes : ['TACTICS'];
+  const doneCount = slots.filter((s) => s === 'done').length;
 
   return (
-    <div className="app" data-phase={game.phase}>
-      <div className="stripes" aria-hidden="true" />
+    <div className="app" data-phase={game.phase} data-run-id={game.runId}>
+      <Masthead progress={progress} manifest={manifest} />
 
-      <header className="masthead-row">
-        <a className="wordmark" href="/" aria-label="Zugzwang — new puzzle">
-          ZUGZWANG<span>.</span>
-        </a>
-        <div className="masthead-stats" aria-label="Your record">
-          <div className="stat">
-            <span className="stat-label">RATING</span>
-            <span className="stat-value" data-testid="masthead-rating">
-              {progress.rating}
-            </span>
-          </div>
-          <div className="stat stat-hide-sm">
-            <span className="stat-label">STREAK</span>
-            <span className="stat-value" data-testid="masthead-streak">
-              {progress.streak}
-            </span>
-          </div>
-          <div className="stat">
-            <span className="stat-label">SOLVED</span>
-            <span className="stat-value" data-testid="masthead-solved">
-              {progress.solved}
-            </span>
-          </div>
-        </div>
-      </header>
-
-      <main className="layout">
+      <main className="stage">
         <section className="board-col" aria-label="Puzzle board">
-          <div className="board-shell" data-puzzle-id={puzzle.id}>
-            <div className="board-topline" aria-hidden="true">
-              <span>{puzzle.solverColor === 'w' ? 'YOU ARE WHITE' : 'YOU ARE BLACK'}</span>
-              <span>No. {puzzle.id.toUpperCase()}</span>
-            </div>
-            <div className="board-frame">
-              <Board
-                fen={game.fen}
-                orientation={orientation}
-                selected={game.selected}
-                targets={targets}
-                lastMove={game.lastMove}
-                lastMoveKey={game.lastMoveKey}
-                hint={hint}
-                wrong={game.wrong}
-                wrongKey={game.wrongKey}
-                checkSquare={checkSquare}
-                interactive={interactive}
-                onSquareClick={onSquareClick}
-              />
-
-              {game.promo && (
-                <div className="promo-backdrop" role="presentation">
-                  <div className="promo-picker" role="dialog" aria-modal="true" aria-label="Choose promotion piece" data-testid="promo-picker">
-                    <p className="promo-title">PROMOTE TO</p>
-                    <div className="promo-options">
-                      {(['q', 'r', 'b', 'n'] as PromoPiece[]).map((p) => (
-                        <button
-                          key={p}
-                          type="button"
-                          className="promo-btn"
-                          data-promo={p}
-                          aria-label={`Promote to ${PROMO_NAME[p]}`}
-                          onClick={() => onPromo(p)}
-                        >
-                          <Piece type={p} color={puzzle.solverColor} />
-                          <span>{PROMO_NAME[p]}</span>
-                        </button>
-                      ))}
-                    </div>
-                    <button type="button" className="promo-cancel" onClick={() => apply({ state: cancelPromotion(gameRef.current ?? game), finished: null })}>
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="board-footer">
-              <div className="turn-badge" data-turn={toMoveColor}>
-                <span className="turn-dot" data-color={toMoveColor} aria-hidden="true" />
-                <span>
-                  {game.phase === 'opponent'
-                    ? `${COLOR_NAME[toMoveColor]} is answering…`
-                    : `You play ${COLOR_NAME[puzzle.solverColor]}`}
-                </span>
-              </div>
-              <div className="moves-left" data-testid="moves-count">
-                {slots.map((s, i) => (
-                  <span key={i} className={`pip pip-${s}`} aria-hidden="true" />
-                ))}
-                <span className="moves-left-label">
-                  {puzzle.solverMoves} move{puzzle.solverMoves === 1 ? '' : 's'}
-                </span>
-              </div>
-            </div>
+          <div className="ribbon">
+            <span className="ribbon-id">Puzzle No. {puzzle.id}</span>
+            <span className="ribbon-sep" aria-hidden="true">
+              ✶
+            </span>
+            <span className="ribbon-rating">Rated {puzzle.rating}</span>
+            <span className="ribbon-sep" aria-hidden="true">
+              ✶
+            </span>
+            <span className="ribbon-moves">
+              {puzzle.solverMoves} moves for {COLOR_NAME[solverColor]}
+            </span>
           </div>
 
-          <div className={`feedback feedback-${game.feedback.kind}`} data-testid="feedback" aria-live="polite">
-            {game.feedback.text}
-          </div>
-        </section>
+          <div className={`board-shell ${finished ? 'is-finished' : ''}`} data-puzzle-id={puzzle.id}>
+            <Board
+              fen={game.fen}
+              orientation={solverColor}
+              selected={game.selected}
+              targets={targets}
+              lastMove={game.lastMove}
+              lastMoveKey={game.lastMoveKey}
+              hint={hint}
+              wrong={game.wrong}
+              wrongKey={game.wrongKey}
+              checkSquare={checkSquare}
+              interactive={interactive}
+              onSquareClick={onSquareClick}
+            />
 
-        <aside className="info-col">
-          <article className="poster" data-testid="poster">
-            <header className="poster-head">
-              <span className="kicker">SPECIAL ISSUE — TACTICS</span>
-              <span className="poster-no">No. {puzzle.id.toUpperCase()}</span>
-            </header>
+            {game.promo && (
+              <PromoPicker color={solverColor} onPick={onPromote} onCancel={onCancelPromo} />
+            )}
 
-            <h1 className="poster-headline" data-testid="headline">
-              {headline.split(' ').map((word, i) => (
-                <span key={i} className={i % 2 ? 'hl-outline' : 'hl-solid'}>
-                  {word}
+            {finished && (
+              <div key={`${game.runId}-${game.phase}`} className={`stamp stamp-${game.phase}`} aria-hidden="true">
+                <span className="stamp-word">{game.phase === 'solved' ? 'SOLVED' : 'REVEALED'}</span>
+                <span className="stamp-sub">
+                  {deltaLabel} rating
                 </span>
-              ))}
-            </h1>
-
-            <div className="poster-rating">
-              <div className="poster-rating-main">
-                <span className="poster-rating-label">PUZZLE RATING</span>
-                <span className="poster-rating-value">{puzzle.rating}</span>
-              </div>
-              <div className="poster-rating-side">
-                <span>{puzzle.solverMoves} moves to find</span>
-                <span>You play {COLOR_NAME[puzzle.solverColor]}</span>
-              </div>
-            </div>
-
-            <div className="poster-themes">
-              {themes.length > 0 ? (
-                themes.map((t, i) => (
-                  <span key={t} className={`chip chip-${i}`}>
-                    {t}
-                  </span>
-                ))
-              ) : (
-                <span className="chip chip-0">TACTICS</span>
-              )}
-            </div>
-
-            <div className="poster-shapes" aria-hidden="true">
-              <span className="shape shape-disc" />
-              <span className="shape shape-line" />
-              <span className="shape shape-cube" />
-            </div>
-
-            <footer className="poster-foot">
-              <span>ZUGZWANG TACTICS POSTER</span>
-              <span>{COLOR_NAME[puzzle.solverColor]} TO MOVE</span>
-            </footer>
-          </article>
-
-          <div className="controls">
-            {card ? (
-              <div className={`result-card result-${card.outcome}`} data-testid="result-card">
-                <div className="result-main">
-                  <span className="result-stamp">
-                    {card.outcome === 'clean' ? 'SOLVED' : card.outcome === 'hinted' ? 'SOLVED · HINT' : 'REVEALED'}
-                  </span>
-                  {card.delta !== null && (
-                    <span className={`result-delta ${card.delta >= 0 ? 'delta-up' : 'delta-down'}`} data-testid="rating-delta">
-                      {card.delta >= 0 ? '+' : ''}
-                      {card.delta} rating
-                    </span>
-                  )}
-                  <span className="result-rating">
-                    {card.prevRating} → <strong>{progress.rating}</strong>
-                  </span>
-                </div>
-                <button ref={nextBtnRef} type="button" className="btn btn-primary btn-next" data-testid="next-btn" onClick={onNext} disabled={loadingNext}>
-                  {loadingNext ? 'Loading…' : 'Next puzzle'}
-                </button>
-              </div>
-            ) : (
-              <div className="controls-row">
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  data-testid="hint-btn"
-                  onClick={onHint}
-                  disabled={game.phase !== 'solving' || game.hintLevel >= 2}
-                >
-                  Hint {game.hintLevel > 0 ? `(${game.hintLevel}/2)` : ''}
-                </button>
-                <button type="button" className="btn btn-ghost" data-testid="reveal-btn" onClick={onReveal} disabled={finished}>
-                  Show solution
-                </button>
               </div>
             )}
           </div>
+
+          <ol className="move-track" aria-label="Moves to find">
+            {slots.map((status, i) => (
+              <li key={i} className={`slot slot-${status}`} data-slot={status}>
+                <span className="slot-num">{i + 1}</span>
+                <span className="slot-word">{status === 'done' ? 'Found' : status === 'now' ? 'To find' : 'Next'}</span>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <aside className="panel" aria-label="Puzzle controls">
+          <div className="panel-head">
+            <p className="kicker">
+              {COLOR_NAME[solverColor]} to move <span aria-hidden="true">/</span> find {puzzle.solverMoves} moves
+            </p>
+            <h1 className="headline" data-testid="headline">
+              {headline}
+            </h1>
+            <ul className="chips" aria-label="Puzzle themes">
+              {chips.map((c) => (
+                <li key={c} className="chip">
+                  {c}
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className={`feedback feedback-${game.feedback.kind}`} role="status" aria-live="polite" data-testid="feedback">
+            <span className="feedback-mark" aria-hidden="true">
+              {game.feedback.kind === 'good' ? '✓' : game.feedback.kind === 'bad' ? '!' : game.feedback.kind === 'hint' ? '?' : '→'}
+            </span>
+            <span className="feedback-text">{game.feedback.text}</span>
+          </div>
+
+          <div className="moves-bar">
+            <span className="moves-label">Your moves</span>
+            <span className="moves-count" data-testid="moves-count">
+              {doneCount} / {puzzle.solverMoves} found
+            </span>
+          </div>
+
+          <div className="actions">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onHint}
+              disabled={!canHint || loadingNext}
+              data-testid="hint-btn"
+            >
+              <span className="btn-small">Hint</span>
+              <span className="btn-big">{game.hintLevel === 0 ? 'Nudge' : `${game.hintLevel}/2 used`}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onReveal}
+              disabled={!canReveal || loadingNext}
+              data-testid="reveal-btn"
+            >
+              <span className="btn-small">Solution</span>
+              <span className="btn-big">Show line</span>
+            </button>
+            <button
+              type="button"
+              className={`btn btn-primary ${finished ? 'btn-next-ready' : ''}`}
+              onClick={onNext}
+              disabled={loadingNext}
+              data-testid="next-btn"
+            >
+              <span className="btn-small">{finished ? 'Up next' : 'Skip it'}</span>
+              <span className="btn-big">{loadingNext ? 'Dealing…' : 'Next puzzle'} →</span>
+            </button>
+          </div>
+
+          {nextError && (
+            <p className="next-error" role="alert">
+              {nextError}
+            </p>
+          )}
+
+          <p className="how-to">
+            Tap one of your pieces, then tap the square to move it. Play every move of the line — the opponent answers on
+            their own. Promotions ask which piece you want.
+          </p>
+
+          <section className="scorecard" aria-label="Your progress">
+            <div className="score-top">
+              <div className="score-main">
+                <span className="score-label">Your rating</span>
+                <span className="score-value" data-testid="rating">
+                  {progress.rating}
+                </span>
+              </div>
+              {game.delta !== null && !loadingNext && (
+                <span
+                  key={`${game.runId}-${game.delta}`}
+                  className={`score-delta ${game.delta >= 0 ? 'is-up' : 'is-down'}`}
+                  data-testid="rating-delta"
+                >
+                  {deltaLabel}
+                </span>
+              )}
+              <div className="score-spark">
+                <Sparkline history={progress.history} />
+                <span className="score-spark-label">Last {Math.max(0, progress.history.length - 1)}</span>
+              </div>
+            </div>
+            <dl className="score-grid">
+              <div>
+                <dt>Solved</dt>
+                <dd data-testid="solved">{progress.solved}</dd>
+              </div>
+              <div>
+                <dt>Accuracy</dt>
+                <dd>{accuracy === null ? '—' : `${accuracy}%`}</dd>
+              </div>
+              <div>
+                <dt>Best streak</dt>
+                <dd>{progress.bestStreak}</dd>
+              </div>
+              <div>
+                <dt>In the pool</dt>
+                <dd>{manifest ? manifest.poolSize.toLocaleString('en-US') : '—'}</dd>
+              </div>
+            </dl>
+            <p className="fine">
+              Saved in this browser only. No account, no limits.{' '}
+              <button type="button" className="link-btn" onClick={onReset} data-testid="reset-btn">
+                Reset progress
+              </button>
+            </p>
+          </section>
         </aside>
       </main>
 
-      <footer className="footer">
-        <span className="footer-rating" data-testid="rating">
-          Rating {progress.rating} · Peak {progress.peak} · {progress.solved} solved
-          {accuracyOf(progress) !== null ? ` · ${accuracyOf(progress)}% accuracy` : ''}
-        </span>
-        <span className="footer-actions">
-          <a className="footer-link" href="https://database.lichess.org/#puzzles" target="_blank" rel="noreferrer">
-            Puzzles: Lichess (CC0)
-          </a>
-          {poolSize !== null && <span className="footer-pool">{poolSize.toLocaleString()} multi-move puzzles</span>}
-          {confirmReset ? (
-            <span className="reset-confirm">
-              Reset rating &amp; progress?{' '}
-              <button type="button" className="link-btn" onClick={onReset}>
-                Yes, reset
-              </button>{' '}
-              <button type="button" className="link-btn" onClick={() => setConfirmReset(false)}>
-                Cancel
-              </button>
-            </span>
-          ) : (
-            <button type="button" className="link-btn" data-testid="reset-btn" onClick={() => setConfirmReset(true)}>
-              Reset progress
-            </button>
-          )}
+      <Ticker poolSize={manifest?.poolSize ?? null} />
+
+      <footer className="colophon">
+        <span>Zugzwang — a poster for people who like being stuck on purpose.</span>
+        <span>
+          Puzzles: Lichess open puzzle database, CC0. Built with chess.js. Every puzzle in the pool needs two or more
+          moves.
         </span>
       </footer>
+
+      <div className="sr-only" aria-live="polite" data-testid="announcer">
+        {announce}
+      </div>
     </div>
   );
 }
-
-/** Board hint overlay: step 1 shows the piece's square, step 2 also shows the target. */
-function hintOf(game: GameState): { from?: Square; to?: Square } | null {
-  if (game.phase !== 'solving' || game.hintLevel === 0) return null;
-  const move = expectedMoveOf(game);
-  if (!move) return null;
-  return game.hintLevel === 1 ? { from: move.from } : { from: move.from, to: move.to };
-}
-
-// Re-export for tests/tools that import the default module.
-export type { SolvedCard };
-// Keep the import used in some build configurations.
-void (null as unknown as CSSProperties);
