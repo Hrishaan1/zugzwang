@@ -6,7 +6,7 @@ Zugzwang is a standalone chess tactics app with a constructivist risograph-poste
 
 ## Live
 
-- App: _set after the first production deploy_
+- App: <https://zugzwang-five.vercel.app>
 - Source: <https://github.com/Hrishaan1/zugzwang>
 
 ## What it does
